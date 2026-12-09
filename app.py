@@ -36,3 +36,79 @@ def dosya_oku(yuklenen):
     if img is None:
         raise ValueError('Dosya okunamadı. Lütfen .mat, .png ya da .jpg yükleyin.')
     return img.astype(np.float32)
+
+
+
+
+
+
+
+# ---------- 2) Model mimarisi: eğitimdekiyle birebir aynı ----------
+class ResNet34Encoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        r = torchvision.models.resnet34(weights=None)   # ağırlıklar best.pt'den gelecek
+        self.stem = nn.Sequential(r.conv1, r.bn1, r.relu)
+        self.pool = r.maxpool
+        self.l1, self.l2, self.l3, self.l4 = r.layer1, r.layer2, r.layer3, r.layer4
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, x):
+        x = (x.repeat(1, 3, 1, 1) - self.mean) / self.std
+        s0 = self.stem(x); s1 = self.l1(self.pool(s0)); s2 = self.l2(s1); s3 = self.l3(s2); s4 = self.l4(s3)
+        return [s0, s1, s2, s3, s4]
+
+
+class DecBlock(nn.Module):
+    def __init__(self, cin, cskip, cout):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(cin + cskip, cout, 3, padding=1, bias=False), nn.BatchNorm2d(cout), nn.ReLU(inplace=True),
+            nn.Conv2d(cout, cout, 3, padding=1, bias=False), nn.BatchNorm2d(cout), nn.ReLU(inplace=True))
+
+    def forward(self, x, skip):
+        x = F.interpolate(x, size=skip.shape[-2:], mode='bilinear', align_corners=False)
+        return self.conv(torch.cat([x, skip], 1))
+
+
+class UNetDecoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.d4 = DecBlock(512, 256, 256); self.d3 = DecBlock(256, 128, 128)
+        self.d2 = DecBlock(128, 64, 64);   self.d1 = DecBlock(64, 64, 32)
+        self.head = nn.Conv2d(32, 1, 1)
+
+    def forward(self, feats, out_size):
+        s0, s1, s2, s3, s4 = feats
+        x = self.d4(s4, s3); x = self.d3(x, s2); x = self.d2(x, s1); x = self.d1(x, s0)
+        return F.interpolate(self.head(x), size=out_size, mode='bilinear', align_corners=False)
+
+
+def masked_pool(feat, w):
+    return (feat * w).sum((2, 3)) / (w.sum((2, 3)) + 1e-6)
+
+
+class MGMTNet(nn.Module):
+    def __init__(self, dropout=0.5, ring_kernel=5):
+        super().__init__()
+        self.enc = ResNet34Encoder(); self.dec = UNetDecoder()
+        self.ring_kernel = ring_kernel
+        self.head = nn.Sequential(nn.Linear(512 * 3 + 256 * 2, 512), nn.ReLU(inplace=True),
+                                  nn.Dropout(dropout), nn.Linear(512, 3))
+
+    def region_feats(self, feat, prob):
+        p = F.interpolate(prob, size=feat.shape[-2:], mode='bilinear', align_corners=False)
+        dil = F.max_pool2d(p, self.ring_kernel, stride=1, padding=self.ring_kernel // 2)
+        ring = (dil - p).clamp(min=0)
+        return masked_pool(feat, p), masked_pool(feat, ring)
+
+    def forward(self, x):
+        feats = self.enc(x)
+        seg = self.dec(feats, x.shape[-2:])
+        prob = torch.sigmoid(seg)                        # tahmin edilen maske
+        z = [F.adaptive_avg_pool2d(feats[4], 1).flatten(1)]
+        for lvl in [4, 3]:
+            inside, ring = self.region_feats(feats[lvl], prob)
+            z += [inside, ring]
+        return {'cls': self.head(torch.cat(z, 1)), 'seg': seg}
