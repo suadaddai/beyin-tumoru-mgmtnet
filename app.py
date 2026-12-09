@@ -148,3 +148,52 @@ def bindirme(x, mask):
     kontur, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     cv2.drawContours(gorsel, kontur, -1, (255, 0, 0), 1)
     return gorsel
+
+
+
+# ---------- 4) Arayüz ----------
+import os
+import glob
+
+st.title('Beyin Tümörü Sınıflandırma ve Bölütleme – MG-MTNet')
+st.markdown(
+    'T1 ağırlıklı kontrastlı MRI kesitinden **tümör türünü** (menenjiyom, glioma, hipofiz) sınıflandırır ve '
+    '**tümör bölgesini** bölütler. Model: MG-MTNet (maske kılavuzlu çok görevli ağ), Figshare beyin tümörü '
+    'veri seti (Cheng ve ark.) ile hasta bazlı bölünmede eğitilmiştir.')
+st.warning('Araştırma prototipidir, klinik tanı amacıyla kullanılamaz.')
+
+with st.spinner('Model yükleniyor (ilk açılışta birkaç saniye sürebilir)...'):
+    model = model_yukle()
+
+yuklenen = st.file_uploader('MRI kesiti yükleyin (.mat, .png veya .jpg)', type=['mat', 'png', 'jpg', 'jpeg'])
+ornekler = sorted(glob.glob('ornekler/*.png'))
+secim = st.selectbox('...ya da test kümesinden bir örnek seçin',
+                     ['(seçilmedi)'] + [os.path.basename(p) for p in ornekler])
+
+ham = None
+if yuklenen is not None:
+    try:
+        ham = dosya_oku(yuklenen)
+    except Exception as e:
+        st.error(f'Dosya okunamadı: {e}')
+        st.stop()
+elif secim != '(seçilmedi)':
+    ham = cv2.imread(os.path.join('ornekler', secim), cv2.IMREAD_GRAYSCALE).astype(np.float32)
+
+if ham is not None:
+    x = on_isle(ham)
+    prob, mask = tahmin_et(model, x)
+    tahmin = int(prob.argmax())
+
+    sol, sag = st.columns(2)
+    with sol:
+        st.image(x, caption='Önişlenmiş giriş (256×256)', clamp=True, width=380)
+    with sag:
+        st.image(bindirme(x, mask), caption='Bölütleme (kırmızı: tahmini tümör)', width=380)
+
+    st.subheader(f'Tahmin: {CLASS_NAMES[tahmin]} (%{100 * prob[tahmin]:.1f})')
+    for i, ad in enumerate(CLASS_NAMES):
+        st.progress(float(prob[i]), text=f'{ad}: %{100 * prob[i]:.1f}')
+    st.write(f'Tahmini tümör alanı: görüntünün %{100 * mask.mean():.2f}’i')
+    if mask.sum() == 0:
+        st.info('Model bu kesitte tümör bölgesi bulamadı.')
