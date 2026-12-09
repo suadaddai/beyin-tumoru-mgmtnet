@@ -112,3 +112,39 @@ class MGMTNet(nn.Module):
             inside, ring = self.region_feats(feats[lvl], prob)
             z += [inside, ring]
         return {'cls': self.head(torch.cat(z, 1)), 'seg': seg}
+
+
+
+
+
+
+
+
+
+
+# ---------- 3) Modeli indir ve yükle (yalnızca ilk açılışta) ----------
+@st.cache_resource
+def model_yukle():
+    yol = hf_hub_download(repo_id=MODEL_REPO, filename='best.pt')
+    sd = torch.load(yol, map_location='cpu')
+    model = MGMTNet()
+    model.load_state_dict({k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()})
+    model.eval()
+    return model
+
+
+@torch.no_grad()
+def tahmin_et(model, x):
+    out = model(torch.from_numpy(x)[None, None])
+    prob = torch.softmax(out['cls'], 1)[0].numpy()
+    mask = (torch.sigmoid(out['seg'])[0, 0].numpy() > 0.5).astype(np.uint8)
+    return prob, mask
+
+
+def bindirme(x, mask):
+    gorsel = np.stack([x] * 3, -1)
+    gorsel[mask == 1] = 0.6 * gorsel[mask == 1] + 0.4 * np.array([1.0, 0.0, 0.0])
+    gorsel = (np.clip(gorsel, 0, 1) * 255).astype(np.uint8)
+    kontur, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cv2.drawContours(gorsel, kontur, -1, (255, 0, 0), 1)
+    return gorsel
