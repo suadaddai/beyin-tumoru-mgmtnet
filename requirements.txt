@@ -4,3 +4,6 @@ opencv-python-headless
 numpy
 h5py
 huggingface_hub
+scikit-learn==1.6.1
+joblib
+pandas
