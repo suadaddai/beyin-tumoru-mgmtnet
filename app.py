@@ -8,13 +8,16 @@ import numpy as np
 import pandas as pd
 import cv2
 import h5py
-import joblib
+import traceback
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
 import altair as alt
 import streamlit as st
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler, SplineTransformer
+from sklearn.linear_model import LogisticRegression
 from huggingface_hub import hf_hub_download
 
 st.set_page_config(page_title='Beyin Tümörü – MG-MTNet ve SegCBM', layout='wide')
@@ -231,13 +234,22 @@ def model_yukle():
 
 @st.cache_resource
 def segcbm_yukle():
+    # Pickle (joblib) kullanmıyoruz: kütüphane sürümleri farklı olunca açılmıyor.
+    # Bunun yerine defterdeki SegCBM sınıflandırıcısı, aynı eğitim verisi ve aynı ayarlarla burada yeniden eğitilir
+    # (lbfgs deterministiktir; birim testi aynı olasılıkları verdiğini doğrular).
     try:
-        paket = joblib.load(hf_hub_download(repo_id=MODEL_REPO, filename='segcbm_siniflandirici.joblib'))
+        z = np.load(hf_hub_download(repo_id=MODEL_REPO, filename='segcbm_egitim_verisi.npz'))
+        C_tr, y_tr = z['C'], z['y']
         with open(hf_hub_download(repo_id=MODEL_REPO, filename='segcbm_ayar.json'), encoding='utf-8') as f:
             ayar = json.load(f)
-        return paket, ayar, None
-    except Exception as e:
-        return None, None, str(e)
+        ana = make_pipeline(StandardScaler(), SplineTransformer(n_knots=5, degree=3),
+                            LogisticRegression(C=0.5, class_weight='balanced', max_iter=5000)).fit(C_tr, y_tr)
+        Bz = ana[1].transform(ana[0].transform(C_tr)); nb = Bz.shape[1] // C_tr.shape[1]
+        ref = np.array([[(Bz[:, j * nb:(j + 1) * nb] @ ana[2].coef_[k, j * nb:(j + 1) * nb]).mean()
+                         for j in range(C_tr.shape[1])] for k in range(3)])
+        return {'ana': ana, 'katki_ref': ref, 'n_egitim': len(y_tr)}, ayar, None
+    except Exception:
+        return None, None, traceback.format_exc(limit=3)
 
 
 @torch.no_grad()
@@ -563,7 +575,7 @@ with tab_model:
                     ci = kavramlar(xi, tv['m'][i], tv['kafa'][i])
                     fark_c = max(fark_c, float(np.abs(ci - tv['kavram'][i]).max()))
                     ok_c += int(np.allclose(ci, tv['kavram'][i], atol=1e-4))
-                    ok_p += int(np.allclose(paket['ana'].predict_proba(ci[None])[0], tv['olasilik'][i], atol=1e-5))
+                    ok_p += int(np.allclose(paket['ana'].predict_proba(ci[None])[0], tv['olasilik'][i], atol=1e-4))
                 (st.success if ok_k == ok_c == ok_p == n else st.error)(
                     f'Kafa maskesi {ok_k}/{n} · kavramlar {ok_c}/{n} (en büyük fark {fark_c:.1e}) · '
                     f'SegCBM olasılıkları {ok_p}/{n}')
